@@ -14,6 +14,7 @@
      長い声ではLINEで押せない長さだと知らせ、「LINEで送れる長さにする」で1,700文字までにおさまり、開くと聞ける
   6b. 合言葉つき：ひとことも隠れ、ちがう合言葉では開かず、正しい合言葉（全角でも）で開いて聞ける。いちばん長い声でも型番40に収まる
   7. 「カメラで読み取る」で、カメラの映像（試験用のにせのカメラに、少しぼかした細かいQRを映す）から読み取れる
+     （計算は裏のスレッドで動き、使えないときは表で読む）
   8. 一度開いたあと新しい版を出すと、1回読み込み直すだけで新しい版が出る。ネットを切っても開ける（sw.js）
 """
 import os, sys, math, base64, re, threading, http.server, functools
@@ -313,6 +314,18 @@ with sync_playwright() as pw:
     except Exception:
         txt = pc.inner_text("#readMsg")
     check("カメラの映像から細かいQRを読み取れる", "秒の声" in txt and pc.is_hidden("#camBox"), f"型番{gray['ver']} {txt}")
+    rd = pc.evaluate("__koe.reader()")
+    check("カメラの読み取りは裏（別のスレッド）で動く", rd["ok"] and rd["on"], str(rd))
+    # 裏の読み取りが使えない端末のつもりで、表だけでも読めるか
+    pd = bc.new_page(viewport={"width": 400, "height": 860}); pd.on("pageerror", lambda e: errs.append(str(e)))
+    pd.route("**/fonts.googleapis.com/**", lambda r: r.abort())
+    pd.goto(URL); pd.wait_for_function("window.__koe && __koe.ready()", timeout=15000)
+    pd.evaluate("__koe.dropReader()"); pd.click("#tabRead"); pd.click("#camBtn")
+    try:
+        pd.wait_for_selector("#resultCard:not([hidden])", timeout=20000); txt2 = pd.inner_text("#rdText")
+    except Exception:
+        txt2 = pd.inner_text("#readMsg")
+    check("裏の読み取りが使えなくても、表で読み取れる", "秒の声" in txt2 and not pd.evaluate("__koe.reader().on"), txt2)
     bc.close(); os.remove(y4m)
     # 新しい版をすぐ出す・オフラインでも開ける（localhost で配り、sw.js を動かす）
     state = {"ver": None}

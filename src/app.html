@@ -115,7 +115,7 @@ footer a{color:var(--ai);}
 
 <div class="wrap">
   <header style="display:flex;flex-direction:column;gap:6px">
-    <h1>声のQR<small>試作版 0.7.3</small></h1>
+    <h1>声のQR<small>試作版 0.7.4</small></h1>
     <p class="lead">録音した声とメロディを、QRコードの中にそのまま入れます。読み取るときにネットはいりません。</p>
   </header>
 
@@ -287,7 +287,7 @@ footer a{color:var(--ai);}
 <div id="printArea"><img id="printImg" alt=""><p id="printCap"></p></div>
 
 <script>/*__QRGEN__*/</script>
-<script>/*__JSQR__*/</script>
+<script id="jsqrSrc">/*__JSQR__*/</script>
 <script>
 (function(){
 "use strict";
@@ -930,6 +930,56 @@ function onRead(bytes){
     show($("readMsg"), "ok", "読み取れました。「再生する」を押してください。"); }
   catch(e){ show($("readMsg"), "warn", "QRコードは読めましたが、声のQRではありませんでした。"); }
 }
+/* 読み取りの計算は裏（別のスレッド）で行い、その間も画面が止まらないようにする（試作版0.7.4）。
+   裏で動かせない端末や、返事がないときは、これまでどおり表で読む */
+const READER_MAIN = `
+var cv = null;
+onmessage = function(e){
+  var d = e.data, out = null, err = null;
+  try {
+    var px = d.buf ? new Uint8ClampedArray(d.buf) : null;
+    if (d.bmp){
+      if (!cv) cv = new OffscreenCanvas(d.w, d.h);
+      cv.width = d.w; cv.height = d.h;
+      var g = cv.getContext("2d", { willReadFrequently:true }); g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+      g.drawImage(d.bmp, d.sx, d.sy, d.sw, d.sh, 0, 0, d.w, d.h); d.bmp.close();
+      px = g.getImageData(0, 0, d.w, d.h).data;
+    }
+    var r = jsQR(px, d.w, d.h, { inversionAttempts:d.inv });
+    out = r && r.binaryData ? new Uint8Array(r.binaryData) : null;
+  } catch(x){ err = String(x); if (d.bmp) try { d.bmp.close(); } catch(y){} }
+  postMessage({ id:d.id, out:out, err:err });
+};`;
+let reader = null, readerOk = true, bmpOk = typeof OffscreenCanvas !== "undefined" && typeof createImageBitmap !== "undefined", jobNo = 0;
+const jobs = new Map();
+function dropReader(){   /* 裏の読み取りをあきらめる（待っている分は失敗で返し、呼んだ側が表で読み直す） */
+  readerOk = false; if (reader){ try { reader.terminate(); } catch(e){} reader = null; }
+  const all = [...jobs.values()]; jobs.clear(); all.forEach(j => { clearTimeout(j.t); j.ng(new Error("reader")); });
+}
+function askReader(msg, transfer){
+  return new Promise((ok, ng) => {
+    if (!readerOk) { ng(new Error("reader")); return; }
+    try {
+      if (!reader){
+        const url = URL.createObjectURL(new Blob([$("jsqrSrc").textContent, "\n", READER_MAIN], { type:"text/javascript" }));
+        reader = new Worker(url);
+        reader.onmessage = e => { const j = jobs.get(e.data.id); if (!j) return; jobs.delete(e.data.id); clearTimeout(j.t); e.data.err ? j.ng(new Error(e.data.err)) : j.ok(e.data.out); };
+        reader.onerror = e => { if (e && e.preventDefault) e.preventDefault(); dropReader(); };
+      }
+      const id = ++jobNo; jobs.set(id, { ok, ng, t:setTimeout(dropReader, 20000) });
+      reader.postMessage(Object.assign({ id }, msg), transfer);
+    } catch(e){ dropReader(); ng(e); }
+  });
+}
+/* キャンバスの絵からQRを読む（裏で。だめなら表で） */
+async function readCanvasAsync(cv, inv){
+  const px = () => cv.getContext("2d", { willReadFrequently:true }).getImageData(0, 0, cv.width, cv.height).data;
+  const w = cv.width, h = cv.height;
+  if (readerOk) try { const d = px(); return await askReader({ buf:d.buffer, w, h, inv }, [d.buffer]); } catch(e){}
+  if (cv.width !== w || cv.height !== h) return null;   /* 待つ間に別の絵に変わっていたら、読み直さない */
+  const r = jsQR(px(), w, h, { inversionAttempts:inv });
+  return r && r.binaryData ? new Uint8Array(r.binaryData) : null;
+}
 /* カメラの映像から読む。
    ・端末に読み取り部品（BarcodeDetector、Androidなど）があれば、それも使う（速くて強い）
    ・jsQR は升目1つが4画素くらいないと読めないので、そのまま／1.5倍に拡大／真ん中を2倍に拡大 を順に試す
@@ -944,29 +994,36 @@ function gotScan(bytes){
   try { extractPayload(bytes); } catch(e){ return false; }   /* 声のQRでなければ読み続ける */
   stopCam(); onRead(bytes); return true;
 }
-function scanFrame(v){
+async function scanFrame(v){
   const w = v.videoWidth, h = v.videoHeight, turn = scanTurn++ % 3;
   let sx = 0, sy = 0, cw = w, ch = h, s = 1;
   if (turn === 1) s = 1.5;
   else if (turn === 2){ cw = Math.round(Math.min(w, h*4/3)*0.92); ch = Math.round(h*0.92); sx = Math.round((w-cw)/2); sy = Math.round((h-ch)/2); s = 2; }
-  scanCv.width = Math.round(cw*s); scanCv.height = Math.round(ch*s);
+  const W = Math.round(cw*s), H = Math.round(ch*s);
+  if (readerOk && bmpOk) try {   /* 拡大も裏で行う */
+    const bmp = await createImageBitmap(v);
+    return await askReader({ bmp, sx, sy, sw:cw, sh:ch, w:W, h:H, inv:"dontInvert" }, [bmp]);
+  } catch(e){ bmpOk = false; }
+  scanCv.width = W; scanCv.height = H;
   const g = scanCv.getContext("2d", { willReadFrequently:true }); g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
   g.drawImage(v, sx, sy, cw, ch, 0, 0, scanCv.width, scanCv.height);
-  const r = jsQR(g.getImageData(0,0,scanCv.width,scanCv.height).data, scanCv.width, scanCv.height, { inversionAttempts:"dontInvert" });
-  return r && r.binaryData ? new Uint8Array(r.binaryData) : null;
+  return readCanvasAsync(scanCv, "dontInvert");
 }
-function scanLoop(){
-  if (!scanning) return;
+let scanSeq = 0;   /* カメラを止めたあとに届いた、前の読み取りの結果は使わない */
+async function scanLoop(seq){
+  if (!scanning || seq !== scanSeq) return;
   const v = $("video");
   if (v.readyState >= 2 && v.videoWidth){
     if (detector && !detBusy){
       detBusy = true;
-      detector.detect(v).then(codes => { detBusy = false; if (scanning) for (const c of codes) if (c.rawValue && gotScan(textBytes(c.rawValue))) return; })
+      detector.detect(v).then(codes => { detBusy = false; if (scanning && seq === scanSeq) for (const c of codes) if (c.rawValue && gotScan(textBytes(c.rawValue))) return; })
         .catch(() => { detBusy = false; });
     }
-    const got = scanFrame(v); if (got && gotScan(got)) return;
+    let got = null; try { got = await scanFrame(v); } catch(e){}
+    if (!scanning || seq !== scanSeq) return;
+    if (got && gotScan(got)) return;
   }
-  setTimeout(scanLoop, 120);
+  setTimeout(() => scanLoop(seq), 120);
 }
 /* ピントを合わせ続ける・ズーム・ライト（端末が対応しているときだけ） */
 function setupTrack(){
@@ -999,22 +1056,25 @@ async function startCam(){
   const v = $("video"); v.srcObject = camStream; $("camBox").hidden = false; $("camStop").hidden = false;
   try { await v.play(); } catch(e){}
   setupTrack(); await initDetector();
-  scanning = true; scanLoop();
+  if (!camStream) return;   /* 準備の間に止められた */
+  scanning = true; scanLoop(++scanSeq);
 }
 function stopCam(){ scanning = false; if (camStream){ camStream.getTracks().forEach(t => t.stop()); camStream = null; } $("camBox").hidden = true; $("camStop").hidden = true; $("zoomRow").hidden = true; }
 $("camBtn").addEventListener("click", () => { if (C2) startCam(); });
 $("camStop").addEventListener("click", stopCam);
+let photoSeq = 0; const photoCv = document.createElement("canvas");
 $("photoFile").addEventListener("change", e => {
   const f = e.target.files[0]; e.target.value = ""; if (!f || !C2) return;
   show($("readMsg"), "info", "写真を調べています…");
-  const url = URL.createObjectURL(f); const img = new Image();
-  img.onload = () => {
+  const url = URL.createObjectURL(f), seq = ++photoSeq; const img = new Image();
+  img.onload = async () => {
     URL.revokeObjectURL(url);
     for (const maxSide of [2400, 1800, 1200, 3200]){
       const sc = Math.min(1, maxSide/Math.max(img.width, img.height));
-      scanCv.width = Math.round(img.width*sc); scanCv.height = Math.round(img.height*sc);
-      scanCv.getContext("2d", { willReadFrequently:true }).drawImage(img, 0, 0, scanCv.width, scanCv.height);
-      const got = readQRFromCanvas(scanCv); if (got){ onRead(got); return; }
+      photoCv.width = Math.round(img.width*sc); photoCv.height = Math.round(img.height*sc);
+      photoCv.getContext("2d", { willReadFrequently:true }).drawImage(img, 0, 0, photoCv.width, photoCv.height);
+      const got = await readCanvasAsync(photoCv, "attemptBoth"); if (seq !== photoSeq) return;   /* 読んでいる間に別の写真が選ばれた */
+      if (got){ onRead(got); return; }
     }
     show($("readMsg"), "warn", "QRコードが見つかりませんでした。QRが写真の大部分を占めるように、正面からピントを合わせて撮り直してください。");
   };
@@ -1067,6 +1127,6 @@ if (STANDALONE){
     navigator.serviceWorker.ready.then(() => { $("offlineStatus").textContent = "この端末には保存済みです。ネットがなくても開けます。"; }).catch(() => {});
 }
 window.__koe = { mixToFloat, wavBlob, audio: () => audioEl, buildPayload, parsePayload, parseMelody, encodeMelody, renderMelody, makeQR, readQRFromCanvas,
-  toB43, fromB43, extractPayload, capLink, capLine, linkBase, shareLink, LINE_MAX, CAP, CANON, lockPayload, unlockPayload, LOCK_OVER, ready: () => !!C2 };
+  toB43, fromB43, extractPayload, capLink, capLine, linkBase, shareLink, LINE_MAX, CAP, CANON, lockPayload, unlockPayload, LOCK_OVER, readCanvasAsync, reader: () => ({ ok:readerOk, bmp:bmpOk, on:!!reader }), dropReader, ready: () => !!C2 };
 })();
 </script>
